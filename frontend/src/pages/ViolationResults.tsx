@@ -6,6 +6,8 @@ import { Badge } from "@/components/ui/badge";
 import { Input } from "@/components/ui/input";
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@/components/ui/select";
 import { Table, TableBody, TableCell, TableHead, TableHeader, TableRow } from "@/components/ui/table";
+import { useToast } from "@/hooks/use-toast";
+import { API_URL } from "@/lib/api";
 import { ArrowLeft, Download, Search, Filter, AlertTriangle, Info, AlertCircle } from "lucide-react";
 
 interface Violation {
@@ -23,6 +25,7 @@ const ViolationResults = () => {
   const { id } = useParams();
   const navigate = useNavigate();
   const location = useLocation();
+  const { toast } = useToast();
   const [searchTerm, setSearchTerm] = useState("");
   const [severityFilter, setSeverityFilter] = useState("all");
   const [typeFilter, setTypeFilter] = useState("all");
@@ -32,14 +35,20 @@ const ViolationResults = () => {
   const transformedViolations: Violation[] = useMemo(() => {
     if (!rawViolations) return [];
     return rawViolations.map((v: string, index: number) => {
-      const isGdpr = v.toLowerCase().includes('gdpr');
-      const isPhi = v.toLowerCase().includes('phi');
-      
-      let violationType: 'PII' | 'PHI' = 'PII';
-      if (isPhi) violationType = 'PHI';
+      const text = v.toLowerCase();
+      const isHipaa = text.includes('[hipaa]') || text.includes('hipaa') || /\bphi\b/.test(text);
+      const isGdpr = text.includes('gdpr') && !text.includes('[hipaa]');
+      const violationType: 'PII' | 'PHI' = isHipaa && !isGdpr ? 'PHI' : 'PII';
 
-      const severityLevels: Array<'Low' | 'Medium' | 'High' | 'Critical'> = ['Low', 'Medium', 'High', 'Critical'];
-      const severity = severityLevels[Math.floor(Math.random() * 4)];
+      // Deterministic severity: identifiers that enable direct harm rank highest.
+      const severity: Violation['severity'] =
+        /\b(ssn|social security|passport|credit card|card number|bank account|medical record|mrn)\b/.test(text)
+          ? 'Critical'
+          : violationType === 'PHI' || /\b(diagnos|prescri|treatment|condition|insurance)/.test(text)
+            ? 'High'
+            : /\b(email|phone|address|date of birth|dob)\b/.test(text)
+              ? 'Medium'
+              : 'Low';
 
       const match = v.match(/row (\d+), column '([^']+)'/);
       const lineNumber = match ? parseInt(match[1], 10) : undefined;
@@ -49,7 +58,7 @@ const ViolationResults = () => {
         id: `${id}-${index}`,
         dataSnippet: v,
         violationType,
-        rule: isGdpr ? "GDPR" : "HIPAA",
+        rule: violationType === "PHI" ? "HIPAA" : "GDPR",
         severity,
         context,
         lineNumber,
@@ -88,7 +97,7 @@ const ViolationResults = () => {
 
   const downloadReport = async () => {
     try {
-      const response = await fetch('http://localhost:8000/api/generate-report', {
+      const response = await fetch(`${API_URL}/api/generate-report`, {
         method: 'POST',
         headers: {
           'Content-Type': 'application/json',
@@ -112,7 +121,11 @@ const ViolationResults = () => {
 
     } catch (error) {
       console.error("Failed to download report:", error);
-      // You could add a toast notification here to inform the user
+      toast({
+        title: "Report download failed",
+        description: error instanceof Error ? error.message : "Could not reach the GraniteRegulate API.",
+        variant: "destructive",
+      });
     }
   };
 

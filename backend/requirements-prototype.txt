@@ -1,0 +1,5 @@
+# Streamlit prototype (app.py) only; not needed for the API.
+-r requirements.txt
+streamlit
+matplotlib
+plotly

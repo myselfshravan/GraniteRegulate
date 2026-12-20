@@ -7,6 +7,7 @@ import { Badge } from "@/components/ui/badge";
 import { useToast } from "@/hooks/use-toast";
 import { Upload as UploadIcon, FileText, Music, AlertCircle, CheckCircle, X } from "lucide-react";
 import { useNavigate } from "react-router-dom";
+import { API_URL, ACCEPT_ATTRIBUTE, isSupportedFile } from "@/lib/api";
 
 interface UploadedFile {
   id: string;
@@ -51,13 +52,11 @@ const Upload = () => {
   };
 
   const handleFiles = (fileList: File[]) => {
-    const validTypes = ['text/csv', 'audio/wav', 'audio/mp3', 'audio/mpeg', 'text/plain'];
-    
     fileList.forEach(file => {
-      if (!validTypes.includes(file.type) && !file.name.endsWith('.csv')) {
+      if (!isSupportedFile(file)) {
         toast({
           title: "Invalid file type",
-          description: `${file.name} is not a supported file type. Please upload CSV or audio files.`,
+          description: `${file.name} is not supported. Upload a CSV, PDF, TXT, WAV or MP3 file.`,
           variant: "destructive",
         });
         return;
@@ -91,7 +90,7 @@ const Upload = () => {
 
     try {
       // 2. Make the API call
-      const response = await fetch('http://localhost:8000/api/analyze', {
+      const response = await fetch(`${API_URL}/api/analyze`, {
         method: 'POST',
         body: formData,
       });
@@ -119,24 +118,29 @@ const Upload = () => {
 
       toast({
         title: "Analysis complete",
-        description: `Found ${results.violations.length} potential violations in ${results.filename}.`,
+        description: results.note
+          ? `${results.filename}: ${results.note}`
+          : `Found ${results.violations.length} potential violations in ${results.filename}.${
+              results.asana_task_created ? " Asana task filed." : ""
+            }`,
         variant: results.violations.length > 0 ? "destructive" : "default",
       });
 
-    } catch (error: any) {
+    } catch (error) {
+      const message = error instanceof Error ? error.message : String(error);
       // 4. Handle errors
       setFiles(prev => prev.map(f => 
         f.id === fileId ? { 
           ...f, 
           status: 'error' as const, 
           progress: 100,
-          error: error.message 
+          error: message 
         } : f
       ));
 
       toast({
         title: "An error occurred",
-        description: error.message,
+        description: message,
         variant: "destructive",
       });
     }
@@ -173,7 +177,7 @@ const Upload = () => {
       <div>
         <h1 className="text-3xl font-bold text-foreground">Upload Data</h1>
         <p className="text-muted-foreground mt-2">
-          Upload CSV files or meeting recordings for GDPR and HIPAA compliance analysis
+          Upload spreadsheets, documents or meeting recordings for GDPR and HIPAA compliance analysis
         </p>
       </div>
 
@@ -182,7 +186,7 @@ const Upload = () => {
         <CardHeader>
           <CardTitle>File Upload</CardTitle>
           <CardDescription>
-            Drag and drop files here or click to select. Supported formats: CSV, WAV, MP3, TXT
+            Drag and drop files here or click to select. Supported formats: CSV, PDF, TXT, WAV, MP3
           </CardDescription>
         </CardHeader>
         <CardContent>
@@ -208,7 +212,7 @@ const Upload = () => {
             <input
               type="file"
               multiple
-              accept=".csv,.wav,.mp3,.txt,audio/*,text/csv"
+              accept={ACCEPT_ATTRIBUTE}
               onChange={handleFileInput}
               className="hidden"
               id="file-upload"
@@ -329,7 +333,7 @@ const Upload = () => {
               <div className="space-y-2 text-sm text-muted-foreground">
                 <p>• CSV files for structured data analysis</p>
                 <p>• Audio files for meeting recording analysis</p>
-                <p>• Text files for document content review</p>
+                <p>• PDF and text files for document content review</p>
               </div>
             </div>
           </CardContent>

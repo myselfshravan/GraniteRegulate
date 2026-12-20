@@ -7,7 +7,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from "@
 import { Calendar } from "@/components/ui/calendar";
 import { Popover, PopoverContent, PopoverTrigger } from "@/components/ui/popover";
 import { format } from "date-fns";
-import { CalendarIcon, Download, Eye, Filter } from "lucide-react";
+import { CalendarIcon, Download, Eye, FileText, Filter } from "lucide-react";
 import { useNavigate } from "react-router-dom";
 
 interface Report {

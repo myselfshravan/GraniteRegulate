@@ -56,7 +56,7 @@ const Settings = () => {
     });
   };
 
-  const handleSettingChange = (category: string, setting: string, value: any) => {
+  const handleSettingChange = (category: string, setting: string, value: unknown) => {
     setSettings(prev => ({
       ...prev,
       [category]: {
