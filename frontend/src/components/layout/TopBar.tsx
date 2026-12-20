@@ -4,7 +4,7 @@ import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Avatar, AvatarFallback, AvatarImage } from "@/components/ui/avatar";
 import { Badge } from "@/components/ui/badge";
-import { SidebarTrigger, useSidebar } from "@/components/ui/sidebar";
+import { SidebarTrigger } from "@/components/ui/sidebar";
 import { useTheme } from "@/components/ThemeProvider";
 import { 
   DropdownMenu, 
@@ -15,7 +15,6 @@ import {
 
 export function TopBar() {
   const { theme, setTheme } = useTheme();
-  const { collapsed } = useSidebar();
 
   return (
     <header className="h-16 border-b bg-card/50 backdrop-blur-sm flex items-center justify-between px-6">
