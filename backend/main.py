@@ -1,130 +1,168 @@
-from fastapi import FastAPI, File, UploadFile, HTTPException
-from fastapi.responses import StreamingResponse
-from fastapi.middleware.cors import CORSMiddleware
-import pandas as pd
-import fitz  # PyMuPDF
-import os
-from typing import List
+"""GraniteRegulate API: upload a file, get its GDPR / HIPAA exposures back."""
 import io
+import logging
+import os
+import tempfile
+import textwrap
+from typing import List
+
+import pandas as pd
+import pymupdf
+from fastapi import FastAPI, File, HTTPException, UploadFile
+from fastapi.middleware.cors import CORSMiddleware
+from fastapi.responses import StreamingResponse
 from reportlab.lib.pagesizes import letter
 from reportlab.pdfgen import canvas
-import tempfile
 
-# --- Import WatsonX AI Functions ---
-from watsonchat import analyze_text_for_violations
-from speech import transcribe_audio
 from asana_client import create_asana_task
+from config import (
+    ServiceNotConfigured,
+    allowed_origins,
+    asana_configured,
+    stt_configured,
+    watsonx_configured,
+)
+from speech import transcribe_audio
+from watsonchat import analyze_text_for_violations, parse_violations
 
-app = FastAPI()
+log = logging.getLogger("graniteregulate")
 
-# CORS middleware to allow requests from the frontend
+app = FastAPI(title="GraniteRegulate", description="GDPR and HIPAA exposure detection with IBM Granite.")
+
 app.add_middleware(
     CORSMiddleware,
-    allow_origins=["http://localhost:8080"],  # Adjust this to your frontend's URL
+    allow_origins=allowed_origins(),
     allow_credentials=True,
     allow_methods=["*"],
     allow_headers=["*"],
 )
 
-# --- Helper Function for PDF Extraction ---
-def extract_text_from_pdf(file_stream):
-    doc = fitz.open(stream=file_stream.read(), filetype="pdf")
-    full_text = ""
-    for page_num in range(doc.page_count):
-        page = doc.load_page(page_num)
-        full_text += page.get_text()
-    return full_text
+# MIME type -> kind, with the file extension as a fallback for browsers and
+# clients that send generic types (application/octet-stream, vnd.ms-excel...).
+MIME_KINDS = {
+    "text/csv": "csv",
+    "application/csv": "csv",
+    "application/vnd.ms-excel": "csv",
+    "application/pdf": "pdf",
+    "text/plain": "txt",
+    "audio/wav": "audio",
+    "audio/x-wav": "audio",
+    "audio/wave": "audio",
+    "audio/vnd.wave": "audio",
+    "audio/mpeg": "audio",
+    "audio/mp3": "audio",
+}
+EXT_KINDS = {".csv": "csv", ".pdf": "pdf", ".txt": "txt", ".wav": "audio", ".mp3": "audio"}
+NO_CONTENT_NOTE = "No content found to analyze."
 
-# --- Main Analysis API Endpoint ---
+
+def file_kind(filename: str | None, content_type: str | None) -> str | None:
+    ext = os.path.splitext(filename or "")[1].lower()
+    if ext in EXT_KINDS:
+        return EXT_KINDS[ext]
+    return MIME_KINDS.get((content_type or "").split(";")[0].strip().lower())
+
+
+def extract_text_from_pdf(data: bytes) -> str:
+    with pymupdf.open(stream=data, filetype="pdf") as doc:
+        return "".join(page.get_text() for page in doc)
+
+
+def extract_text(kind: str, data: bytes, filename: str, content_type: str | None) -> str:
+    if kind == "csv":
+        if not data.strip():
+            return ""
+        return pd.read_csv(io.BytesIO(data)).to_string()
+    if kind == "pdf":
+        return extract_text_from_pdf(data)
+    if kind == "txt":
+        return data.decode("utf-8", errors="replace")
+    # audio: Watson STT reads from a file path
+    suffix = os.path.splitext(filename)[1] or ".wav"
+    with tempfile.NamedTemporaryFile(delete=False, suffix=suffix) as tmp:
+        tmp.write(data)
+        path = tmp.name
+    try:
+        return transcribe_audio(path, content_type)
+    finally:
+        os.unlink(path)
+
+
+@app.get("/")
+def read_root():
+    return {"message": "Welcome to the GraniteRegulate Compliance Checker API"}
+
+
+@app.get("/api/health")
+def health():
+    return {
+        "status": "ok",
+        "watsonx_configured": watsonx_configured(),
+        "stt_configured": stt_configured(),
+        "asana_configured": asana_configured(),
+    }
+
+
 @app.post("/api/analyze")
 async def analyze_file(file: UploadFile = File(...)):
-    allowed_types = ["text/csv", "application/pdf", "audio/mpeg", "audio/wav", "audio/mp3"]
-    if file.content_type not in allowed_types:
-        raise HTTPException(status_code=400, detail=f"Invalid file type. Received {file.content_type}. Please upload a CSV, PDF, or audio file.")
+    filename = file.filename or "upload"
+    kind = file_kind(filename, file.content_type)
+    if kind is None:
+        raise HTTPException(
+            status_code=400,
+            detail=f"Unsupported file type ({file.content_type}). Upload a CSV, PDF, TXT, WAV or MP3 file.",
+        )
 
-    filename = file.filename
-    text_to_analyze = ""
-
+    data = await file.read()
     try:
-        # --- Text Extraction based on File Type ---
-        if file.content_type == "text/csv":
-            df = pd.read_csv(file.file)
-            text_to_analyze = df.to_string()
+        text = extract_text(kind, data, filename, file.content_type)
+        if not text.strip():
+            return {"filename": filename, "violations": [], "note": NO_CONTENT_NOTE}
 
-        elif file.content_type == "application/pdf":
-            text_to_analyze = extract_text_from_pdf(file.file)
+        violations = parse_violations(analyze_text_for_violations(text))
+    except ServiceNotConfigured as exc:
+        raise HTTPException(status_code=503, detail=str(exc)) from exc
+    except Exception as exc:  # surface processing errors to the UI
+        log.exception("Failed to analyze %s", filename)
+        raise HTTPException(status_code=500, detail=f"An error occurred while processing the file: {exc}") from exc
 
-        elif file.content_type in ["audio/mpeg", "audio/wav", "audio/mp3"]:
-            # Save the uploaded audio to a temporary file to be processed by the speech-to-text SDK
-            with tempfile.NamedTemporaryFile(delete=False, suffix=os.path.splitext(filename)[1]) as tmp_audio:
-                tmp_audio.write(await file.read())
-                tmp_audio_path = tmp_audio.name
-            
-            # Transcribe the audio file
-            text_to_analyze = transcribe_audio(tmp_audio_path)
-            
-            # Clean up the temporary file
-            os.unlink(tmp_audio_path)
+    asana_task_created = False
+    if violations:
+        notes = "The following violations were detected:\n\n" + "\n".join(f"- {v}" for v in violations)
+        asana_task_created = create_asana_task(f"Compliance Violation Detected in {filename}", notes)
 
-        # --- Perform AI Analysis ---
-        if not text_to_analyze.strip():
-            return {"filename": filename, "violations": ["No content found to analyze."]}
+    return {"filename": filename, "violations": violations, "asana_task_created": asana_task_created}
 
-        # Call the WatsonX AI model for analysis
-        # The result from the model is a single string, which we can wrap in a list
-        analysis_result = analyze_text_for_violations(text_to_analyze)
-        violations = [line.strip() for line in analysis_result.split('\n') if line.strip()]
-
-        # --- Create Asana Task if Violations are Found ---
-        if violations:
-            task_name = f"Compliance Violation Detected in {filename}"
-            task_notes = "The following violations were detected:\n\n" + "\n".join(violations)
-            create_asana_task(task_name, task_notes)
-
-
-    except Exception as e:
-        # Log the full error for debugging
-        print(f"An error occurred: {e}")
-        raise HTTPException(status_code=500, detail=f"An error occurred while processing the file: {str(e)}")
-
-    return {"filename": filename, "violations": violations}
 
 @app.post("/api/generate-report")
 async def generate_report(violations: List[str]):
     buffer = io.BytesIO()
     c = canvas.Canvas(buffer, pagesize=letter)
-    
-    # Set up the PDF
     width, height = letter
-    c.drawString(72, height - 72, "Compliance Violation Report")
-    c.setFont("Helvetica", 10)
-    
-    text = c.beginText(72, height - 108)
-    text.setFont("Helvetica", 10)
-    
-    if not violations:
-        text.textLine("No violations found.")
-    else:
-        for line in violations:
-            # Simple line wrapping
-            if len(line) > 100:
-                text.textLine(line[:100])
-                text.textLine(line[100:])
-            else:
-                text.textLine(line)
-            text.moveCursor(0, 5) # Add a bit of space
+    margin, line_height = 72, 14
 
-    c.drawText(text)
+    c.setFont("Helvetica-Bold", 14)
+    c.drawString(margin, height - margin, "Compliance Violation Report")
+    y = height - margin - 30
+    c.setFont("Helvetica", 10)
+
+    entries = violations or ["No violations found."]
+    for index, entry in enumerate(entries, start=1):
+        prefix = f"{index}. " if violations else ""
+        lines = textwrap.wrap(prefix + entry, 95, subsequent_indent="    ") or [prefix]
+        for line in lines:
+            if y < margin:
+                c.showPage()
+                c.setFont("Helvetica", 10)
+                y = height - margin
+            c.drawString(margin, y, line)
+            y -= line_height
+        y -= 5
+
     c.save()
-    
     buffer.seek(0)
-    
     return StreamingResponse(
         buffer,
         media_type="application/pdf",
-        headers={"Content-Disposition": "attachment;filename=violation_report.pdf"}
+        headers={"Content-Disposition": "attachment; filename=violation_report.pdf"},
     )
-
-@app.get("/")
-def read_root():
-    return {"message": "Welcome to the GraniteRegulate Compliance Checker API"}

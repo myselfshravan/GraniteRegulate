@@ -1,0 +1,10 @@
+fastapi
+uvicorn[standard]
+python-multipart
+python-dotenv
+pandas
+PyMuPDF
+reportlab
+ibm-watsonx-ai
+ibm-watson
+asana
